@@ -592,16 +592,34 @@ class VisionSdpaAttention(nn.Module):
                         return output
                 return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
 
-        # [b, 1, s, s]
-        if attention_mask is None:
+        if (
+            attention_mask is None
+            and self.softmax_in_single_precision
+            and self.flatten_batch
+            and self.num_heads == self.num_kv_heads
+            and cu_seqlens is not None
+        ):
+            # MiniCPM-V packs many independent 2x2 windows. Treat equal,
+            # fully covered segments as a batch for the FP32 softmax below.
+            offsets = tuple(cu_seqlens.cpu().tolist())
+            count = len(offsets) - 1
+            if (
+                count > 1
+                and s > 0
+                and s % count == 0
+                and offsets == tuple(range(0, s + 1, s // count))
+            ):
+                bsz, s = count, s // count
+            else:
+                attention_mask = self._generate_mask_cache(s, True, offsets)
+        elif attention_mask is None:
             attention_mask = self.generate_patch_attention_mask(
                 s, cu_seqlens, flatten_batch=self.flatten_batch
             )
-
-        if attention_mask is None:
-            if self.softmax_in_single_precision:
+            if attention_mask is None and self.softmax_in_single_precision:
                 raise RuntimeError("Empty attention mask")
-        else:
+
+        if attention_mask is not None:
             attention_mask = attention_mask.to(device=q.device)
 
         q = q.reshape(bsz, s, self.num_heads, self.head_size).transpose(1, 2)
@@ -612,10 +630,10 @@ class VisionSdpaAttention(nn.Module):
             k = rearrange(k, "b h s d -> b h d s")
             attn_weights = torch.matmul(q, k) * self.scale
             del k
-            # masking
-            attention_mask = (~attention_mask) * torch.finfo(q.dtype).min
-            attn_weights = attn_weights + attention_mask
-            del attention_mask
+            if attention_mask is not None:
+                attention_mask = (~attention_mask) * torch.finfo(q.dtype).min
+                attn_weights = attn_weights + attention_mask
+                del attention_mask
             # full-precision
             attn_weights = nn.functional.softmax(
                 attn_weights, dim=-1, dtype=torch.float32

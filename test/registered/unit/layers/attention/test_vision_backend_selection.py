@@ -199,6 +199,43 @@ def test_per_sequence_sdpa_matches_masked(flatten_batch, cu):
     torch.testing.assert_close(output, _masked_forward(backend, q, k, v, cu_seqlens))
 
 
+@pytest.mark.parametrize(
+    ("cu", "s", "batched"),
+    [
+        ([0, 4, 8, 12], 12, True),  # MiniCPM-V 2x2 windows
+        ([0, 5, 10], 10, True),
+        ([0, 3, 8, 12], 12, False),  # same total, different boundaries
+        ([0, 4, 8], 12, False),  # padded tail
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_packed_fp32_softmax(monkeypatch, cu, s, batched, dtype):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=True,
+        softmax_in_single_precision=True,
+        softmax_scale=0.23,
+    )
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32)
+    q, k, v = (x.to(dtype) for x in _sdpa_qkv(s))
+    expected = _masked_forward(backend, q, k, v, cu_seqlens)
+    if batched:
+        monkeypatch.setattr(
+            backend,
+            "_generate_mask_cache",
+            Mock(side_effect=AssertionError("equal windows need no dense mask")),
+        )
+    output = backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens)
+    torch.testing.assert_close(output, expected)
+
+    # A caller-provided mask takes priority even for equal windows.
+    mask = torch.eye(s, dtype=torch.bool).unsqueeze(0)
+    masked = backend(q, k, v, bsz=1, cu_seqlens=cu_seqlens, attention_mask=mask)
+    torch.testing.assert_close(masked, v)
+
+
 def test_packed_segment_plan_groups_short_equal_segments():
     lengths = (4, 4, 0, 2, 4, 16, 2, 2, 4)
     bounds = (0, *itertools.accumulate(lengths))
