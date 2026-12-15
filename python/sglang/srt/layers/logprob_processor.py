@@ -109,6 +109,24 @@ def get_top_logprobs_raw(
     no_copy_to_cpu: bool = False,
 ):
     max_k = max(top_logprobs_nums)
+    # ScheduleBatch.merge_batch can pad either end with zero requests.
+    # Trim those rows with a view so we still need only one topk.
+    start = 0
+    mixed = (
+        stage == LogprobStage.DECODE
+        and max_k > 0
+        and len(top_logprobs_nums) == logprobs.shape[0]
+        and 0 in top_logprobs_nums
+    )
+    if mixed:
+        end = len(top_logprobs_nums)
+        while top_logprobs_nums[start] == 0:
+            start += 1
+        while top_logprobs_nums[end - 1] == 0:
+            end -= 1
+        if start or end < len(top_logprobs_nums):
+            logprobs = logprobs[start:end]
+
     values, indices = logprobs.topk(max_k, dim=-1)
     if not no_copy_to_cpu:
         values = values.tolist()
@@ -118,9 +136,16 @@ def get_top_logprobs_raw(
     top_logprobs_idx = []
 
     if stage == LogprobStage.DECODE:
+        if mixed and no_copy_to_cpu:
+            # The async copy expects tensors even for empty rows.
+            empty_val, empty_idx = values[0, :0], indices[0, :0]
         for i, k in enumerate(top_logprobs_nums):
-            top_logprobs_val.append(values[i][:k])
-            top_logprobs_idx.append(indices[i][:k])
+            if mixed and k == 0:
+                top_logprobs_val.append(empty_val if no_copy_to_cpu else [])
+                top_logprobs_idx.append(empty_idx if no_copy_to_cpu else [])
+            else:
+                top_logprobs_val.append(values[i - start][:k])
+                top_logprobs_idx.append(indices[i - start][:k])
     else:
         pt = 0
         for k, pruned_len in zip(top_logprobs_nums, extend_logprob_pruned_lens_cpu):
